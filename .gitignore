@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime user data
+settings.json
+habits.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.log

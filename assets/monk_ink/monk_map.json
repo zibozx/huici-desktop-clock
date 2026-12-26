@@ -1,0 +1,46 @@
+{
+  "version": 2,
+  "note": "原创水墨小沙弥「慧慈」12 张动图与动作分组；groups 的键为动作名，值为对应的 GIF 名称（不含扩展名），可自行增删调整。",
+  "groups": {
+    "idle": [
+      "ink_idle"
+    ],
+    "meditate": [
+      "ink_meditate"
+    ],
+    "read": [
+      "ink_read"
+    ],
+    "listen": [
+      "ink_listen"
+    ],
+    "write": [
+      "ink_write"
+    ],
+    "eat": [
+      "ink_eat"
+    ],
+    "drink": [
+      "ink_drink"
+    ],
+    "sport": [
+      "ink_sport"
+    ],
+    "doze": [
+      "ink_doze"
+    ],
+    "stretch": [
+      "ink_stretch"
+    ],
+    "happy": [
+      "ink_greet"
+    ],
+    "greet": [
+      "ink_greet"
+    ]
+  },
+  "ambient": [
+    "ink_woodfish"
+  ],
+  "unused": []
+}
