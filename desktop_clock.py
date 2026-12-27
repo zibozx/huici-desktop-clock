@@ -34,14 +34,16 @@ import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import (
+    QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QVariantAnimation, Signal,
+)
 from PySide6.QtGui import (
     QBrush, QColor, QCursor, QFont, QFontMetrics, QIcon, QLinearGradient, QMovie, QPainter,
     QPainterPath, QPen, QPixmap, QRadialGradient,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
-    QApplication, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
+    QApplication, QGraphicsOpacityEffect, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMenu,
     QPushButton, QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
@@ -58,6 +60,10 @@ SHADOW = 14          # 卡片外留白（用于绘制阴影）
 PAD = 18             # 卡片内左右边距
 WINDOW_W = SHADOW * 2 + PAD * 2 + 296
 MAX_HABITS = 12      # 事项数量上限
+DISPLAY_MODES = (("full", "完整"), ("compact", "精简"), ("focus", "专注"))
+MODE_NAMES = {k for k, _ in DISPLAY_MODES}
+MODE_FULL_MIN_H = 420   # 仅完整模式保留原来的最小高度，精简/专注按内容自适应
+MAX_WIDGET_H = 16777215
 
 # 慧慈动作映射：事项 id / 名称 -> 动作名
 HABIT_POSE_BY_ID = {
@@ -125,6 +131,7 @@ DEFAULT_SETTINGS = {
     "mascot": "monk",      # monk = 慧慈动图；zen = 水墨「禅」字
     "mascot_pack": "huici",  # 形象版本（本仓库仅「慧慈」一套）
     "sound": True,         # 专注结束是否播放引磬
+    "display_mode": "full",  # full 完整 / compact 精简（仅上半部分 + 专注）/ focus 仅专注
 }
 
 LIGHT = {
@@ -244,6 +251,8 @@ def load_settings() -> dict:
         s["mascot"] = "monk"
     if s.get("mascot_pack") not in MONK_PACKS:
         s["mascot_pack"] = "huici"
+    if s.get("display_mode") not in MODE_NAMES:
+        s["display_mode"] = "full"
     return s
 
 
@@ -401,6 +410,47 @@ class HabitStore:
 # --------------------------------------------------------------------------- #
 # 自绘组件
 # --------------------------------------------------------------------------- #
+class PageStack(QWidget):
+    """主页面 / 统计页的手动切换容器。
+
+    不用 QStackedWidget：后者会用所有页（含隐藏的统计页）的最大尺寸来算窗口
+    最小高度，精简 / 专注模式会被统计页撑高。这里用普通 QVBoxLayout + 显隐，
+    隐藏页不参与高度计算。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pages: list[QWidget] = []
+        self._index = 0
+        self._lay = QVBoxLayout(self)
+        self._lay.setContentsMargins(0, 0, 0, 0)
+        self._lay.setSpacing(0)
+
+    def addWidget(self, w: QWidget):
+        self._lay.addWidget(w)
+        self._pages.append(w)
+        w.setVisible(len(self._pages) - 1 == self._index)
+        self.updateGeometry()
+
+    def setCurrentIndex(self, idx: int):
+        if idx < 0 or idx >= len(self._pages) or idx == self._index:
+            if 0 <= idx < len(self._pages):
+                for i, w in enumerate(self._pages):
+                    w.setVisible(i == idx)
+            return
+        self._index = idx
+        for i, w in enumerate(self._pages):
+            w.setVisible(i == idx)
+        self._lay.invalidate()
+        self.updateGeometry()
+
+    def currentIndex(self) -> int:
+        return self._index
+
+    def currentWidget(self):
+        return self._pages[self._index] if self._pages else None
+
+
 class HairLine(QWidget):
     def __init__(self, pal, parent=None):
         super().__init__(parent)
@@ -498,22 +548,34 @@ class FocusRing(QWidget):
 
     def paintEvent(self, e):
         p = QPainter(self)
+        # 透明命中区：Windows 分层窗口按像素 alpha 判定点击穿透，全透明处会点到桌面。
+        # 这里用几乎不可见（alpha=1）的实心圆铺满整个圆形范围，保证圆环内任意位置
+        # 都能响应左键开始/暂停、右键菜单和拖动。
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, False)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(0, 0, 0, 1))
+        p.drawEllipse(self.rect())
+        p.restore()
         p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(5, 5, self.width() - 10, self.height() - 10)
+        w = self.width()
+        pad = w * 0.06
+        rect = QRectF(pad, pad, w - pad * 2, w - pad * 2)
+        pen_w = max(3.5, w * 0.0655)
         pen = QPen(self.pal["track"])
-        pen.setWidthF(5.5)
+        pen.setWidthF(pen_w)
         pen.setCapStyle(Qt.RoundCap)
         p.setPen(pen)
         p.setBrush(Qt.NoBrush)
         p.drawEllipse(rect)
         if self.frac > 0:
             pen = QPen(self.pal["accent"])
-            pen.setWidthF(5.5)
+            pen.setWidthF(pen_w)
             pen.setCapStyle(Qt.RoundCap)
             p.setPen(pen)
             p.drawArc(rect, 90 * 16, -int(self.frac * 360 * 16))
         f = QFont("Segoe UI")
-        f.setPixelSize(15)
+        f.setPixelSize(max(13, int(round(w * 0.178))))
         p.setFont(f)
         p.setPen(self.pal["text"] if self.active else self.pal["sub"])
         p.drawText(self.rect(), Qt.AlignCenter, self.text)
@@ -1774,6 +1836,9 @@ class StickerWindow(QWidget):
         if self.theme not in PALETTES:
             self.theme = "light"
         self.pal = PALETTES[self.theme]
+        self.display_mode = self.settings.get("display_mode", "full")
+        if self.display_mode not in MODE_NAMES:
+            self.display_mode = "full"
 
         self._drag_offset = None
         self._last_day = date.today()
@@ -1782,11 +1847,17 @@ class StickerWindow(QWidget):
         self._really_quit = False
         self.tray = None
         self._tray_menu = None
+        self._tray_mode_acts: dict = {}
         self._editing = False
         self._draft: list[dict] = []
         self._last_toggle = None      # (habit_id, timestamp) 用于双击时撤销误打卡
         self._edit_rows_n = -1
         self.chips: list[HabitChip] = []
+        self._mode_anim = None
+        self._mode_anim_state = None
+        self._mode_effects: dict = {}
+        self._focus_solo = False
+        self._card_alpha = 1.0   # 卡片底色 / 边框 / 阴影不透明度：完整、精简为 1，专注模式为 0
 
         self.setWindowTitle("桌面时钟挂件")
         self.setAttribute(Qt.WA_TranslucentBackground, True)
@@ -1795,6 +1866,7 @@ class StickerWindow(QWidget):
 
         self._build_ui()
         self._build_tray()
+        self._apply_mode(self.display_mode)
         self._update_titles()
         self._apply_theme()
         self._rebuild_habits()
@@ -1834,21 +1906,281 @@ class StickerWindow(QWidget):
         base = Qt.FramelessWindowHint | Qt.Tool
         return base | (Qt.WindowStaysOnTopHint if top else Qt.WindowStaysOnBottomHint)
 
+    def _min_window_height(self) -> int:
+        return MODE_FULL_MIN_H if self.display_mode == "full" else 0
+
+    def _measure_window_height(self, clamp: bool = True) -> int:
+        """窗口目标高度 = 根布局上下留白 + 当前各显示区块的自然高度。
+
+        不直接读顶层布局 / QStackedWidget 的 sizeHint：隐藏页与异步 LayoutRequest
+        会让刚切换模式时的高度读数滞后；按区块自然高度求和最稳定。
+        """
+        m = self.layout().contentsMargins()
+        total = m.top() + m.bottom()
+        for host in (self.top_host, self.focus_host, self.habits_host):
+            if not host.isHidden():
+                total += self._host_natural_height(host)
+        total = int(round(total))
+        if clamp:
+            total = max(total, self._min_window_height())
+        return total
+
+    def _host_natural_height(self, host: QWidget) -> int:
+        lay = host.layout()
+        if lay is None:
+            return 0
+        lay.invalidate()
+        lay.activate()
+        w = max(120, WINDOW_W - 2 * (SHADOW + PAD))
+        if lay.hasHeightForWidth():
+            return int(round(lay.totalHeightForWidth(w)))
+        return int(round(lay.sizeHint().height()))
+
     def _adjust_height(self):
+        if self._mode_anim is not None:
+            return
         try:
-            # 经文 / 动图/文字刚变化时 LayoutRequest 还是异步的，先主动让各级布局缓存失效
-            for w in (self.page_main, self.page_stats, self.stack, self):
-                w.ensurePolished()
-                if w.layout() is not None:
-                    w.layout().invalidate()
-            self.layout().activate()
-            if self.layout().hasHeightForWidth():
-                h = self.layout().totalHeightForWidth(WINDOW_W)
-            else:
-                h = self.layout().sizeHint().height()
-            self.resize(WINDOW_W, max(int(h), 420))
+            self.resize(WINDOW_W, self._measure_window_height())
         except Exception:
             self.adjustSize()
+
+    # ---------------- 显示模式：完整 / 精简 / 专注 ----------------
+    def _arrange_focus(self, solo: bool):
+        """专注模块排版。
+
+        完整 / 精简：圆环在左，右侧为状态文字与开始/重置按钮（横排）。
+        专注模式：只保留原本 84px 的圆环并水平居中，文字与按钮隐藏，窗口宽度不变。
+        """
+        g = self.focus_grid
+        for w in (self.ring, self.lbl_focus, self.focus_buttons):
+            g.removeWidget(w)
+        for c in range(2):
+            g.setColumnStretch(c, 0)
+        for r in range(2):
+            g.setRowStretch(r, 0)
+        self.lbl_focus.setVisible(not solo)
+        self.focus_buttons.setVisible(not solo)
+        if solo:
+            g.setContentsMargins(0, 0, 0, 0)
+            g.setHorizontalSpacing(0)
+            g.setVerticalSpacing(0)
+            g.addWidget(self.ring, 0, 0, Qt.AlignCenter)
+            g.setColumnStretch(0, 1)
+        else:
+            g.setContentsMargins(0, 0, 0, 12)
+            g.setHorizontalSpacing(12)
+            g.setVerticalSpacing(8)
+            g.addWidget(self.ring, 0, 0, 2, 1, Qt.AlignLeft | Qt.AlignVCenter)
+            g.addWidget(self.lbl_focus, 0, 1, Qt.AlignLeft | Qt.AlignBottom)
+            g.addWidget(self.focus_buttons, 1, 1, Qt.AlignLeft | Qt.AlignTop)
+            g.setColumnStretch(1, 1)
+            g.setRowStretch(0, 1)
+            g.setRowStretch(1, 1)
+            self._focus_buttons_layout.setSpacing(8)
+        self._focus_solo = solo
+        g.invalidate()
+
+    def _apply_mode(self, mode: str):
+        if mode not in MODE_NAMES:
+            mode = "full"
+        self.top_host.setVisible(mode != "focus")
+        self.focus_host.setVisible(True)
+        self.habits_host.setVisible(mode == "full")
+        self._arrange_focus(mode == "focus")
+        self._card_alpha = 0.0 if mode == "focus" else 1.0
+        self.update()
+        for w in (self.top_host, self.focus_host, self.habits_host):
+            w.setMaximumHeight(MAX_WIDGET_H)
+            if w.graphicsEffect() is not None:
+                w.setGraphicsEffect(None)
+        self._mode_effects.clear()
+
+    def _clamped_position(self, x: int, y: int, h: int):
+        scr = (QApplication.screenAt(QPoint(x + 60, y + 30))
+               or QApplication.screenAt(QPoint(x + 60, y + max(1, h) - 30))
+               or QApplication.primaryScreen())
+        if scr is None:
+            return x, y
+        g = scr.availableGeometry()
+        x = max(g.left(), min(x, g.right() - WINDOW_W + 1))
+        y = max(g.top(), min(y, g.bottom() - max(1, h) + 1))
+        return int(x), int(y)
+
+    def _clamp_window_position(self):
+        x, y = self._clamped_position(self.x(), self.y(), self.height())
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
+
+    def _discard_edit_for_mode(self):
+        """切换模式时若正在编辑事项，静默放弃草稿并回到事项列表（不写盘）。"""
+        if not self._editing:
+            return
+        self._editing = False
+        self._edit_rows_n = -1
+        self.edit_list.set_items([])
+        self.edit_box.hide()
+        self.normal_box.show()
+
+    def _sync_mode_checks(self):
+        for key, act in self._tray_mode_acts.items():
+            act.setChecked(key == self.display_mode)
+
+    def set_display_mode(self, mode: str, animate: bool = True, persist: bool = True):
+        if mode not in MODE_NAMES or mode == self.display_mode:
+            return
+        if self._mode_anim is not None:
+            self._finish_mode_animation()
+        if self._editing:
+            self._discard_edit_for_mode()
+        if self.stack.currentIndex() != 0:
+            self.show_main()
+        old = self.display_mode
+        self.display_mode = mode
+        if persist:
+            self.settings["display_mode"] = mode
+            save_settings(self.settings)
+        self._sync_mode_checks()
+        if animate and self.isVisible():
+            self._start_mode_animation(old, mode)
+        else:
+            self._apply_mode(mode)
+            self._adjust_height()
+            self._clamp_window_position()
+            self._save_position()
+            QTimer.singleShot(0, self._deferred_mode_fit)
+            QTimer.singleShot(60, self._deferred_mode_fit)
+
+    def _deferred_mode_fit(self):
+        """显隐切换后 Qt 的 LayoutRequest 是异步的，下一拍再按真实最小尺寸校正一次。"""
+        if self._mode_anim is not None:
+            return
+        self._adjust_height()
+        x, y = self._clamped_position(self.x(), self.y(), self.height())
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
+            self._save_position()
+
+    def _start_mode_animation(self, old_mode: str, new_mode: str):
+        hosts = (self.top_host, self.focus_host, self.habits_host)
+        start_h = {w: (max(0, w.height()) if w.isVisible() else 0) for w in hosts}
+        start_x, start_y = self.x(), self.y()
+        start_card = self._card_alpha
+        target_card = 0.0 if new_mode == "focus" else 1.0
+        old_solo = self._focus_solo
+        new_solo = new_mode == "focus"
+        focus_changes = old_solo != new_solo
+
+        # 先按目标模式排好，量出各区块自然高度与窗口目标高度
+        self._apply_mode(new_mode)
+        for w in hosts:
+            w.setMaximumHeight(MAX_WIDGET_H)
+        self.main_layout.invalidate()
+        target_h = {w: (self._host_natural_height(w) if w.isVisible() else 0) for w in hosts}
+        target_total = self._measure_window_height(clamp=False)
+        tx, ty = self._clamped_position(start_x, start_y, target_total)
+
+        # 回到起始排版，准备逐帧过渡
+        self._arrange_focus(old_solo)
+        self._card_alpha = start_card
+        self.update()
+        for w in hosts:
+            w.setMaximumHeight(int(start_h[w]))
+            w.setVisible(start_h[w] > 0 or target_h[w] > 0)
+
+        self._mode_effects = {}
+        for w in hosts:
+            sh, th = start_h[w], target_h[w]
+            if sh <= 0 and th <= 0:
+                continue
+            if sh > 0 and th > 0 and w is not self.focus_host:
+                continue
+            if sh > 0 and th > 0 and w is self.focus_host and not focus_changes:
+                continue
+            eff = QGraphicsOpacityEffect(w)
+            eff.setOpacity(1.0)
+            w.setGraphicsEffect(eff)
+            self._mode_effects[w] = eff
+        for w in hosts:
+            if w in self._mode_effects:
+                continue
+            if w.graphicsEffect() is not None:
+                w.setGraphicsEffect(None)
+
+        anim = QVariantAnimation(self)
+        anim.setDuration(260)
+        anim.setStartValue(0.0)
+        anim.setEndValue(1.0)
+        anim.setEasingCurve(QEasingCurve.InOutCubic)
+        anim.valueChanged.connect(lambda v: self._on_mode_animation(v))
+        anim.finished.connect(self._finish_mode_animation)
+        self._mode_anim = anim
+        self._mode_anim_state = {
+            "hosts": hosts, "start": start_h, "target": target_h,
+            "start_x": start_x, "start_y": start_y, "target_x": tx, "target_y": ty,
+            "start_card": start_card, "target_card": target_card,
+            "focus_changes": focus_changes, "swapped": not focus_changes,
+            "new_mode": new_mode,
+        }
+        anim.start()
+
+    def _on_mode_animation(self, v):
+        st = self._mode_anim_state
+        if st is None:
+            return
+        p = max(0.0, min(1.0, float(v)))
+        if not st["swapped"] and p >= 0.3:
+            st["swapped"] = True
+            self._arrange_focus(st["new_mode"] == "focus")
+        for w in st["hosts"]:
+            sh, th = st["start"][w], st["target"][w]
+            w.setMaximumHeight(int(round(sh + (th - sh) * p)))
+        self._card_alpha = st["start_card"] + (st["target_card"] - st["start_card"]) * p
+        self.update()
+        for w, eff in self._mode_effects.items():
+            sh, th = st["start"][w], st["target"][w]
+            if w is self.focus_host and st["focus_changes"]:
+                if p < 0.3:
+                    eff.setOpacity(max(0.0, 1.0 - 0.92 * (p / 0.3)))
+                else:
+                    eff.setOpacity(min(1.0, 0.08 + 0.92 * ((p - 0.3) / 0.7)))
+            elif sh <= 0:
+                eff.setOpacity(p)
+            else:
+                eff.setOpacity(max(0.0, 1.0 - p))
+        h = self.layout().contentsMargins().top() + self.layout().contentsMargins().bottom()
+        for w in st["hosts"]:
+            if not w.isHidden():
+                h += max(0, w.maximumHeight())
+        x = st["start_x"] + (st["target_x"] - st["start_x"]) * p
+        y = st["start_y"] + (st["target_y"] - st["start_y"]) * p
+        self.setGeometry(int(round(x)), int(round(y)), WINDOW_W, max(120, int(round(h))))
+
+    def _finish_mode_animation(self):
+        st = self._mode_anim_state
+        anim = self._mode_anim
+        self._mode_anim = None
+        self._mode_anim_state = None
+        if anim is not None:
+            try:
+                anim.stop()
+            except Exception:
+                pass
+            anim.deleteLater()
+        for w in list(self._mode_effects):
+            try:
+                w.setGraphicsEffect(None)
+            except Exception:
+                pass
+        self._mode_effects.clear()
+        mode = st["new_mode"] if st is not None else self.display_mode
+        self._apply_mode(mode)
+        self._adjust_height()
+        x, y = self._clamped_position(self.x(), self.y(), self.height())
+        if (x, y) != (self.x(), self.y()):
+            self.move(x, y)
+        self._save_position()
+        QTimer.singleShot(0, self._deferred_mode_fit)
+        QTimer.singleShot(60, self._deferred_mode_fit)
 
     def _on_any_screen(self, x: int, y: int) -> bool:
         pt = QPoint(x + 60, y + 60)
@@ -1884,7 +2216,7 @@ class StickerWindow(QWidget):
         root.setContentsMargins(SHADOW + PAD, SHADOW + 16, SHADOW + PAD, SHADOW + 14)
         root.setSpacing(0)
 
-        self.stack = QStackedWidget(self)
+        self.stack = PageStack(self)
         root.addWidget(self.stack)
 
         # ===== 主页面 =====
@@ -1892,13 +2224,20 @@ class StickerWindow(QWidget):
         ml = QVBoxLayout(main)
         ml.setContentsMargins(0, 0, 0, 0)
         ml.setSpacing(0)
+        self.main_layout = ml
 
-        # ===== 顶部：左列（时间 / 日期 / 每日一句） + 右列（慧慈形象区） =====
+        # ===== 顶部（top_host）：左列（时间 / 日期 / 每日一句） + 右列（慧慈形象区） =====
+        self.top_host = QWidget(main)
+        self.top_host.setAttribute(Qt.WA_TranslucentBackground, True)
+        tl = QVBoxLayout(self.top_host)
+        tl.setContentsMargins(0, 0, 0, 8)
+        tl.setSpacing(0)
+
         top = QHBoxLayout()
         top.setContentsMargins(0, 0, 0, 0)
         top.setSpacing(2)
 
-        left_host = QWidget(main)
+        left_host = QWidget(self.top_host)
         left_host.setFixedWidth(160)
         ll = QVBoxLayout(left_host)
         ll.setContentsMargins(0, 0, 0, 0)
@@ -1922,7 +2261,7 @@ class StickerWindow(QWidget):
         ll.addWidget(self.lbl_date)
         ll.addSpacing(6)
 
-        # 每日一句（经文 / 禅宗语录）：单击换下一句（与右键「换一句」等效），按住仍可拖动窗口
+        # 每日一句（经文 / 禅宗语录）：单击换下一句，按住仍可拖动窗口
         self.lbl_quote = ClickableLabel("")
         self.lbl_quote.setObjectName("quote")
         self.lbl_quote.setWordWrap(True)
@@ -1943,26 +2282,21 @@ class StickerWindow(QWidget):
         self.mascot.setMinimumHeight(158)
         self.mascot.setMinimumWidth(132)
         top.addWidget(self.mascot, 1)
-        ml.addLayout(top)
-        ml.addSpacing(8)
+        tl.addLayout(top)
+        ml.addWidget(self.top_host)
 
-        # 专注
-        row = QHBoxLayout()
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(12)
+        # ===== 专注区（focus_host）：完整/精简时横排，专注模式时居中放大竖排 =====
+        self.focus_host = QWidget(main)
+        self.focus_host.setAttribute(Qt.WA_TranslucentBackground, True)
+        self.focus_grid = QGridLayout(self.focus_host)
+        self.focus_grid.setContentsMargins(0, 0, 0, 12)
+        self.focus_grid.setHorizontalSpacing(12)
+        self.focus_grid.setVerticalSpacing(8)
+
         self.ring = FocusRing(self.pal)
         self.ring.clicked.connect(self.toggle_focus)
-        row.addWidget(self.ring)
-        col = QVBoxLayout()
-        col.setContentsMargins(0, 0, 0, 0)
-        col.setSpacing(6)
-        col.addStretch(1)
         self.lbl_focus = QLabel("专注 25 分钟")
         self.lbl_focus.setObjectName("fstatus")
-        col.addWidget(self.lbl_focus)
-        brow = QHBoxLayout()
-        brow.setContentsMargins(0, 0, 0, 0)
-        brow.setSpacing(8)
         self.btn_focus = QPushButton("开始")
         self.btn_focus.setObjectName("primary")
         self.btn_focus.setCursor(Qt.PointingHandCursor)
@@ -1971,21 +2305,30 @@ class StickerWindow(QWidget):
         self.btn_reset.setObjectName("ghost")
         self.btn_reset.setCursor(Qt.PointingHandCursor)
         self.btn_reset.clicked.connect(self.reset_focus)
+        self.focus_buttons = QWidget(self.focus_host)
+        brow = QHBoxLayout(self.focus_buttons)
+        brow.setContentsMargins(0, 0, 0, 0)
+        brow.setSpacing(8)
         brow.addWidget(self.btn_focus)
         brow.addWidget(self.btn_reset)
         brow.addStretch(1)
-        col.addLayout(brow)
-        col.addStretch(1)
-        row.addLayout(col, 1)
-        ml.addLayout(row)
-        ml.addSpacing(12)
+        self._focus_buttons_layout = brow
+        self._arrange_focus(False)
+        ml.addWidget(self.focus_host)
+
+        # ===== 下半区（habits_host）：分隔线 + 今日事项 / 编辑事项 =====
+        self.habits_host = QWidget(main)
+        self.habits_host.setAttribute(Qt.WA_TranslucentBackground, True)
+        hl = QVBoxLayout(self.habits_host)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(0)
 
         self.sep = HairLine(self.pal)
-        ml.addWidget(self.sep)
-        ml.addSpacing(10)
+        hl.addWidget(self.sep)
+        hl.addSpacing(10)
 
         # ===== 下半区：今日事项（normal_box） / 编辑事项（edit_box）二选一显示 =====
-        self.normal_box = QWidget(main)
+        self.normal_box = QWidget(self.habits_host)
         nl = QVBoxLayout(self.normal_box)
         nl.setContentsMargins(0, 0, 0, 0)
         nl.setSpacing(0)
@@ -2031,10 +2374,10 @@ class StickerWindow(QWidget):
         addrow.addStretch(1)
         nl.addLayout(addrow)
         nl.addStretch(1)
-        ml.addWidget(self.normal_box)
+        hl.addWidget(self.normal_box)
 
         # 编辑事项（草稿式：完成写入，取消还原；无任何系统弹窗）
-        self.edit_box = QWidget(main)
+        self.edit_box = QWidget(self.habits_host)
         el = QVBoxLayout(self.edit_box)
         el.setContentsMargins(0, 0, 0, 0)
         el.setSpacing(0)
@@ -2080,9 +2423,10 @@ class StickerWindow(QWidget):
         erow.addWidget(self.btn_cancel)
         el.addLayout(erow)
         el.addStretch(1)
-        ml.addWidget(self.edit_box)
+        hl.addWidget(self.edit_box)
         self.edit_box.hide()
 
+        ml.addWidget(self.habits_host)
         ml.addStretch(1)
         self.stack.addWidget(main)
         self.page_main = main
@@ -2133,6 +2477,14 @@ class StickerWindow(QWidget):
         style_menu(menu, self.pal)
         act_show = menu.addAction("显示 / 隐藏")
         act_show.triggered.connect(self.toggle_visible)
+        sub = menu.addMenu("模式")
+        self._tray_mode_acts = {}
+        for key, label in DISPLAY_MODES:
+            act = sub.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(key == self.display_mode)
+            act.triggered.connect(lambda checked=False, k=key: self.set_display_mode(k))
+            self._tray_mode_acts[key] = act
         menu.addSeparator()
         act_quit = menu.addAction("退出")
         act_quit.triggered.connect(self.quit_app)
@@ -2253,7 +2605,7 @@ class StickerWindow(QWidget):
         self.open_edit(hid)
 
     def open_edit(self, focus_hid: str | None = None):
-        if self._editing:
+        if self._editing or self.display_mode != "full":
             return
         self._editing = True
         self._draft = [{"id": h["id"], "name": h["name"]} for h in self.store.habits]
@@ -2328,6 +2680,8 @@ class StickerWindow(QWidget):
         self.chart.set_data(self.store.habits, self.store.records)
 
     def show_stats(self):
+        if self.display_mode != "full":
+            return
         self._refresh_chart()
         self.stack.setCurrentIndex(1)
 
@@ -2398,13 +2752,13 @@ class StickerWindow(QWidget):
         self.play_chime()
 
     def play_chime(self, force: bool = False):
-        """播放引磬提示音；force=True 时忽略静音设置（菜单「试听」用）。"""
+        """播放引磬提示音；force=True 时忽略静音设置（菜单选「引磬」即时试听用）。"""
         if force or bool(self.settings.get("sound", True)):
             play_chime_file()
 
     # ---------------- 每日一句 ----------------
     def _update_quote(self):
-        tip = "点一下：换下一句 · 每日零点自动更换（也可右键「换一句」）"
+        tip = "点一下：换下一句 · 每日零点自动更换"
         if not self.quotes:
             self.lbl_quote.setText("")
             self.lbl_quotesrc.setText("")
@@ -2480,6 +2834,12 @@ class StickerWindow(QWidget):
     def set_sound(self, on: bool):
         self.settings["sound"] = bool(on)
         save_settings(self.settings)
+
+    def _choose_sound(self, on: bool):
+        """菜单选择提示音：选「引磬」立即响一声作为试听，选「静音」不响。"""
+        self.set_sound(on)
+        if on:
+            self.play_chime(force=True)
 
     # ---------------- 主循环 ----------------
     def _tick(self):
@@ -2566,6 +2926,13 @@ class StickerWindow(QWidget):
         menu = QMenu(self)
         style_menu(menu, pal)
 
+        sub = menu.addMenu("模式")
+        for key, label in DISPLAY_MODES:
+            act = sub.addAction(label)
+            act.setCheckable(True)
+            act.setChecked(self.display_mode == key)
+            act.triggered.connect(lambda checked=False, k=key: self.set_display_mode(k))
+
         sub = menu.addMenu("透明度")
         try:
             cur_op = float(self.settings.get("opacity", 1.0))
@@ -2590,6 +2957,9 @@ class StickerWindow(QWidget):
             act.setCheckable(True)
             act.setChecked(int(self.settings.get("focus_minutes", 25)) == m)
             act.triggered.connect(lambda checked=False, v=m: self.set_focus_minutes(v))
+        act = menu.addAction("重置专注")
+        act.setEnabled(self.display_mode == "focus")
+        act.triggered.connect(self.reset_focus)
 
         menu.addSeparator()
         act = menu.addAction("置顶显示")
@@ -2597,13 +2967,14 @@ class StickerWindow(QWidget):
         act.setChecked(bool(self.settings.get("top", True)))
         act.triggered.connect(lambda checked: self.set_always_top(checked))
 
-        act = menu.addAction("开机自动启动")
+        act = menu.addAction("开机启动")
         act.setCheckable(True)
         act.setChecked(is_autostart_enabled())
         act.triggered.connect(self._toggle_autostart)
 
-        sub = menu.addMenu("右上角形象")
-        for key, label in (("monk", "慧慈"), ("zen", "禅字")):
+        sub = menu.addMenu("卡通形象")
+        sub.setEnabled(self.display_mode != "focus")
+        for key, label in (("monk", "开启"), ("zen", "关闭")):
             act = sub.addAction(label)
             act.setCheckable(True)
             act.setChecked(self.settings.get("mascot", "monk") == key)
@@ -2611,7 +2982,7 @@ class StickerWindow(QWidget):
 
         avail_packs = available_monk_packs()
         if len(avail_packs) > 1:
-            sub = menu.addMenu("形象版本")
+            sub = menu.addMenu("卡通版本")
             for key in avail_packs:
                 info = MONK_PACKS[key]
                 act = sub.addAction(f"{info['label']}（{info['desc']}）")
@@ -2624,16 +2995,10 @@ class StickerWindow(QWidget):
             act = sub.addAction(label)
             act.setCheckable(True)
             act.setChecked(bool(self.settings.get("sound", True)) == val)
-            act.triggered.connect(lambda checked=False, v=val: self.set_sound(v))
-        act = menu.addAction("试听引磬")
-        act.triggered.connect(lambda: self.play_chime(force=True))
-        act = menu.addAction("换一句")
-        act.triggered.connect(self.next_quote)
-        act = menu.addAction("换一种表情")
-        act.triggered.connect(lambda: self.mascot.shuffle())
+            act.triggered.connect(lambda checked=False, v=val: self._choose_sound(v))
 
         menu.addSeparator()
-        act = menu.addAction("隐藏到托盘")
+        act = menu.addAction("隐藏")
         act.triggered.connect(self.hide)
         act = menu.addAction("退出")
         act.triggered.connect(self.quit_app)
@@ -2678,8 +3043,12 @@ class StickerWindow(QWidget):
 
     # ---------------- 绘制 ----------------
     def paintEvent(self, e):
+        # 专注模式不画卡片、边框和阴影，只留悬浮的圆环倒计时
+        if self._card_alpha <= 0.001:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
+        p.setOpacity(self._card_alpha)
         pal = self.pal
         rect = QRectF(self.rect()).adjusted(SHADOW, SHADOW, -SHADOW, -SHADOW)
 
